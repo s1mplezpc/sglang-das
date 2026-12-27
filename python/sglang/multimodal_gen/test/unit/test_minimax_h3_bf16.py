@@ -187,6 +187,28 @@ def test_indexed_bf16_tail_and_residual_ownership(width):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
+@torch.no_grad()
+def test_gfx936_refiner_qknorm_without_rope():
+    if not h3._is_hcu_gfx936():
+        pytest.skip("gfx936 required")
+    torch.manual_seed(73)
+    packed = torch.randn(117, 3, 28, 128, dtype=torch.bfloat16, device="cuda")
+    work = packed.clone()
+    q, k, v = work.unbind(dim=1)
+    qn, kn = (h3._norm(128, eps=1e-5).cuda() for _ in range(2))
+    for norm in (qn, kn):
+        norm.weight.normal_(mean=1.0, std=0.1)
+    assert h3.can_use_fused_inplace_qknorm(128, q.dtype)
+    actual = h3._apply_qk_norm(q, k, qn, kn, 128, allow_hcu=True)
+    assert torch.equal(v, packed[:, 2])
+    for i, norm in enumerate((qn, kn)):
+        assert actual[i].data_ptr() == work[:, i].data_ptr()
+        expected = norm(packed[:, i]).float()
+        error = (actual[i].float() - expected).norm() / expected.norm()
+        assert error.item() < 0.01
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
 @pytest.mark.parametrize("heads", [5, 56])
 @torch.no_grad()
 def test_gfx936_partial_rope_preserves_packed_v(heads):

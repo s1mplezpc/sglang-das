@@ -125,7 +125,11 @@ struct QKNormKernelWarp {
     auto Sk = SymbolicSize{"k_stride"};
     auto device = SymbolicDevice{};
     D.set_value(kHeadDim);
+#ifdef USE_ROCM
+    device.set_options<kDLCUDA, kDLROCM>();
+#else
     device.set_options<kDLCUDA>();
+#endif
 
     TensorMatcher({N, Q, D})  // q input
         .with_strides({Sq, D, 1})

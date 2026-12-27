@@ -64,10 +64,11 @@ def _can_use_fused_qknorm_rope(
     round_norm_before_rope: bool,
     pack_kv: bool,
     cache_has_full_width: bool,
+    *,
+    allow_hcu: bool = False,
 ) -> bool:
-    # This JIT kernel emits CUDA source. Keep the existing unfused
-    # QK-Norm + RoPE implementation on HCU instead of attempting CUDA JIT.
-    if is_hcu():
+    # Only H3 on gfx936 opts into the ROCm warp implementation.
+    if is_hcu() and not allow_hcu:
         return False
     if dtype not in _SUPPORTED_DTYPES or cache_dtype not in _SUPPORTED_CACHE_DTYPES:
         logger.warning(
@@ -141,6 +142,8 @@ def can_use_fused_inplace_qknorm_rope(
     round_norm_before_rope: bool = False,
     pack_kv: bool = False,
     cache_has_full_width: bool = False,
+    *,
+    allow_hcu: bool = False,
 ) -> bool:
     return _can_use_fused_qknorm_rope(
         head_dim,
@@ -151,6 +154,7 @@ def can_use_fused_inplace_qknorm_rope(
         round_norm_before_rope,
         pack_kv,
         cache_has_full_width,
+        allow_hcu=allow_hcu,
     )
 
 

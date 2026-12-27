@@ -15,6 +15,8 @@ from sglang.multimodal_gen.runtime.utils.common import get_bool_env_var
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS: bool = False
+    SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_RMSNORM_SCALE_SHIFT: bool = False
     SGLANG_MINIMAX_H3_QUANT_OPTIMIZE: bool = True
     SGLANG_MINIMAX_H3_INT8_ENABLE: bool = True
     SGLANG_MINIMAX_H3_INT8_FUSION: bool = True
@@ -157,6 +159,13 @@ def _lazy_path(
 # begin-env-vars-definition
 
 environment_variables: dict[str, Callable[[], Any]] = {
+    # BF16 H3 opt-ins can change intermediate rounding.
+    "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS": _lazy_bool(
+        "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS", "false"
+    ),
+    "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_RMSNORM_SCALE_SHIFT": _lazy_bool(
+        "SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_RMSNORM_SCALE_SHIFT", "false"
+    ),
     # Only used after recognizing a validated MiniMax-H3 INT8/FP8 checkpoint.
     "SGLANG_MINIMAX_H3_QUANT_OPTIMIZE": _lazy_bool(
         "SGLANG_MINIMAX_H3_QUANT_OPTIMIZE", "true"

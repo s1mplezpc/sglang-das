@@ -492,7 +492,11 @@ struct QKNormRopeKernel {
     auto id_type = SymbolicDType{};
     D.set_value(kHeadDim);
     R.set_value(kRopeDim);
+#ifdef USE_ROCM
+    device.set_options<kDLCUDA, kDLROCM>();
+#else
     device.set_options<kDLCUDA>();
+#endif
 
     TensorMatcher({N, Q, D}).with_strides({Dq, Dd, 1}).with_dtype<DType>().with_device(device).verify(q);
     TensorMatcher({N, K, D}).with_strides({Dk, Dd, 1}).with_dtype<DType>().with_device(device).verify(k);

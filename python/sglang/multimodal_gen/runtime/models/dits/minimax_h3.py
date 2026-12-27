@@ -8,16 +8,12 @@ contract accepts packed inference keyword arguments and returns packed logits.
 from __future__ import annotations
 
 import math
-import os
-import struct
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack
 from typing import Any, Callable
 
 import torch
 import torch.nn as nn
-from safetensors.torch import safe_open
 
 from sglang.kernels.ops.activation.activation import (
     silu_and_mul_with_activation_rounding_,
@@ -29,7 +25,10 @@ from sglang.kernels.ops.diffusion import (
     indexed_gate_bf16_,
     indexed_scale_shift_bf16_,
 )
-from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+from sglang.kernels.ops.layernorm.norm import (
+    can_use_fused_inplace_qknorm,
+    fused_inplace_qknorm,
+)
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
@@ -44,7 +43,6 @@ from sglang.multimodal_gen.runtime.distributed import (
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
-    get_tp_rank,
     get_ulysses_ctx,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
@@ -66,6 +64,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
+    MiniMaxH3AdalnCache,
+    plan_keys,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -170,6 +173,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "img_position_ids",
         "rope_cache",
         "unique_timesteps",
+        "adaln_cache_slot",
         "inverse_indices",
         "update_mask",
         "update_audio_mask",
@@ -407,22 +411,47 @@ def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
     return nn.functional.silu(gate) * up
 
 
+def _is_hcu_gfx936() -> bool:
+    if not is_hcu():
+        return False
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return getattr(props, "gcnArchName", "").partition(":")[0] == "gfx936"
+
+
+def _hcu_qknorm_rope_4heads(*args, **kwargs) -> None:
+    from sglang.kernels.ops.diffusion import (
+        try_fused_inplace_qknorm_rope_4heads,
+    )
+
+    if not try_fused_inplace_qknorm_rope_4heads(*args, **kwargs):
+        fused_inplace_qknorm_rope(*args, **kwargs)
+
+
 def _apply_qk_norm(
     q: torch.Tensor,
     k: torch.Tensor,
     q_norm: nn.RMSNorm,
     k_norm: nn.RMSNorm,
     head_dim: int,
+    *,
+    allow_hcu: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (
         q.is_cuda
-        and not is_hcu()
         and q.dtype == _BF16_DTYPE
         and q.dtype == k.dtype == q_norm.weight.dtype == k_norm.weight.dtype
         and q.stride(-1) == k.stride(-1) == 1
         and q.stride(-2) == k.stride(-2) == head_dim
         and q_norm.eps == k_norm.eps
         and not torch.compiler.is_compiling()
+        and (
+            not is_hcu()
+            or (
+                allow_hcu
+                and not torch.is_grad_enabled()
+                and can_use_fused_inplace_qknorm(head_dim, q.dtype)
+            )
+        )
     ):
         fused_inplace_qknorm(
             q,
@@ -722,16 +751,27 @@ class MiniMaxH3Attention(nn.Module):
         self.k_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         # cache width covers cos/sin for temporal, height, and width frequencies
         rope_dim = 6 * arch.rope_inv_freq_len
+        self._hcu_bf16 = (
+            quant_config is None
+            and arch.attention_head_dim == 128
+            and rope_dim == 96
+            and _is_hcu_gfx936()
+        )
         self._use_fused_qknorm_rope = (
-            current_platform.is_cuda()
-            and can_use_fused_inplace_qknorm_rope(
-                arch.attention_head_dim,
-                rope_dim,
-                True,
-                _BF16_DTYPE,
-                cache_dtype=_BF16_DTYPE,
-                round_norm_before_rope=True,
-            )
+            current_platform.is_cuda() or self._hcu_bf16
+        ) and can_use_fused_inplace_qknorm_rope(
+            arch.attention_head_dim,
+            rope_dim,
+            True,
+            _BF16_DTYPE,
+            cache_dtype=_BF16_DTYPE,
+            round_norm_before_rope=True,
+            allow_hcu=self._hcu_bf16,
+        )
+        self._use_hcu_4heads = (
+            self._hcu_bf16
+            and self._use_fused_qknorm_rope
+            and envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_DIT_QKNORM_ROPE_4HEADS
         )
         self.out_proj = RowParallelLinear(
             self.inner_dim,
@@ -953,11 +993,30 @@ class MiniMaxH3Attention(nn.Module):
                 self.q_norm,
                 self.k_norm,
                 self.head_dim,
+                allow_hcu=self._hcu_bf16,
             )
         else:
             cos_sin_cache, positions = rope_cache
-            if self._use_fused_qknorm_rope and not torch.compiler.is_compiling():
-                fused_inplace_qknorm_rope(
+            if (
+                self._use_fused_qknorm_rope
+                and not torch.compiler.is_compiling()
+                and (
+                    not self._hcu_bf16
+                    or (
+                        q.is_cuda
+                        and not torch.is_grad_enabled()
+                        and q.dtype == k.dtype == cos_sin_cache.dtype == _BF16_DTYPE
+                        and self.q_norm.weight.dtype
+                        == self.k_norm.weight.dtype
+                        == _BF16_DTYPE
+                        and cos_sin_cache.shape[-1] == 96
+                    )
+                )
+            ):
+                apply_rope = fused_inplace_qknorm_rope
+                if self._use_hcu_4heads:
+                    apply_rope = _hcu_qknorm_rope_4heads
+                apply_rope(
                     q,
                     k,
                     self.q_norm.weight,
@@ -977,6 +1036,7 @@ class MiniMaxH3Attention(nn.Module):
                     self.q_norm,
                     self.k_norm,
                     self.head_dim,
+                    allow_hcu=self._hcu_bf16,
                 )
                 q, k = _apply_rope_qk(q, k, cos_sin_cache, positions)
 
@@ -1115,303 +1175,6 @@ class MiniMaxH3AdalnProj(nn.Module):
         return self.split_output(x)
 
 
-# A ref2va request carrying both a visual and an audio reference reaches four
-# distinct timesteps in one step: video, audio, the imgvid condition and the
-# audio reference. That is the widest case, so it is the default; a deployment
-# serving only narrower tasks (t2va reaches 2, fl2va 3) can shrink the slab
-# proportionally via --minimax-h3-adaln-plan-width.
-MINIMAX_H3_ADALN_MAX_PLAN_WIDTH = 4
-
-
-def _plan_key(timesteps: torch.Tensor) -> tuple[int, ...]:
-    """One denoise step's unique timesteps as their exact fp32 bit patterns."""
-    return tuple(
-        struct.unpack("<I", struct.pack("<f", float(value)))[0]
-        for value in timesteps.tolist()
-    )
-
-
-class MiniMaxH3AdalnCache(nn.Module):
-    """Precomputed AdaLN outputs for fixed FP32 timestep plans."""
-
-    _FORMAT_VERSION = "2"
-    plan_timesteps: torch.Tensor
-    plan_lengths: torch.Tensor
-    block_params: torch.Tensor
-    final_params: torch.Tensor
-
-    def __init__(
-        self,
-        arch: MiniMaxH3DiTArchConfig,
-        *,
-        path: str | None = None,
-        model_variant: str | None = None,
-        weight_files: list[str] | None = None,
-        max_plans: int = 64,
-        max_plan_width: int = MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
-    ) -> None:
-        super().__init__()
-        if (path is None) == (weight_files is None):
-            raise ValueError(
-                "MiniMax H3 AdaLN cache takes exactly one of path (prebuilt "
-                "sidecar) or weight_files (rebuild from the checkpoint)"
-            )
-        if max_plans < 1:
-            raise ValueError("MiniMax H3 AdaLN cache max_plans must be positive")
-        if max_plan_width < 1:
-            raise ValueError(
-                "MiniMax H3 AdaLN cache max_plan_width must be positive; "
-                "set --minimax-h3-adaln-plan-width to at least 1"
-            )
-        self.path = path
-        self.model_variant = model_variant
-        self.weight_files = weight_files
-        self.max_plans = max_plans
-        self.max_plan_width = max_plan_width
-        self.num_layers = arch.num_layers
-        self.hidden_size = arch.hidden_size
-        self.block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * arch.hidden_size
-        self.final_width = 2 * arch.hidden_size
-        # Rebuild path only: plan bit pattern -> slot, tracked on the host.
-        self._slots: dict[tuple[int, ...], int] = {}
-        self.rebuilds = 0
-
-    def load(self, device: torch.device) -> None:
-        if self.path is None:
-            self._allocate(device)
-            return
-        if not os.path.isfile(self.path):
-            raise ValueError(f"MiniMax H3 AdaLN cache does not exist: {self.path}")
-
-        with safe_open(self.path, framework="pt", device="cpu") as cache_file:
-            metadata = cache_file.metadata() or {}
-            if metadata.get("format_version") != self._FORMAT_VERSION:
-                raise ValueError(
-                    "MiniMax H3 AdaLN cache has an unsupported or missing format_version"
-                )
-            cache_variant = metadata.get("model_variant")
-            if self.model_variant is not None and cache_variant != self.model_variant:
-                raise ValueError(
-                    "MiniMax H3 AdaLN cache model_variant does not match the loaded "
-                    f"variant ({cache_variant!r} != {self.model_variant!r})"
-                )
-            plan_timesteps = cache_file.get_tensor("plan_timesteps")
-            plan_lengths = cache_file.get_tensor("plan_lengths")
-            block_params = cache_file.get_tensor("block_params")
-            final_params = cache_file.get_tensor("final_params")
-
-        expected_block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * self.hidden_size
-        expected_final_width = 2 * self.hidden_size
-        if (
-            plan_timesteps.dtype != _FP32_DTYPE
-            or plan_timesteps.ndim != 2
-            or plan_lengths.dtype != torch.int64
-            or plan_lengths.shape != (plan_timesteps.shape[0],)
-            or (plan_lengths < 1).any()
-            or (plan_lengths > plan_timesteps.shape[1]).any()
-        ):
-            raise ValueError("MiniMax H3 AdaLN cache has invalid timestep plans")
-        if block_params.dtype != _BF16_DTYPE or block_params.shape != (
-            plan_timesteps.shape[0],
-            plan_timesteps.shape[1],
-            self.num_layers,
-            expected_block_width,
-        ):
-            raise ValueError("MiniMax H3 AdaLN cache has invalid block_params")
-        if final_params.dtype != _BF16_DTYPE or final_params.shape != (
-            plan_timesteps.shape[0],
-            plan_timesteps.shape[1],
-            expected_final_width,
-        ):
-            raise ValueError("MiniMax H3 AdaLN cache has invalid final_params")
-
-        self.register_buffer("plan_timesteps", plan_timesteps.to(device))
-        self.register_buffer("plan_lengths", plan_lengths.to(device))
-        self.register_buffer("block_params", block_params.to(device))
-        self.register_buffer("final_params", final_params.to(device))
-
-    def _allocate(self, device: torch.device) -> None:
-        """Empty slab for the rebuild path; its pointers must never move.
-
-        ``plan_lengths`` starts at zero and that is what keeps unused slots out
-        of ``lookup``: a real plan always has at least one timestep, so a zero
-        length can never match. Breakable CUDA graph keys its replay signature
-        on tensor pointers, so this is allocated once and only written in place.
-        """
-        width = self.max_plan_width
-        self.register_buffer(
-            "plan_timesteps",
-            torch.zeros((self.max_plans, width), dtype=_FP32_DTYPE, device=device),
-        )
-        self.register_buffer(
-            "plan_lengths",
-            torch.zeros((self.max_plans,), dtype=torch.int64, device=device),
-        )
-        self.register_buffer(
-            "block_params",
-            torch.zeros(
-                (self.max_plans, width, self.num_layers, self.block_width),
-                dtype=_BF16_DTYPE,
-                device=device,
-            ),
-        )
-        self.register_buffer(
-            "final_params",
-            torch.zeros(
-                (self.max_plans, width, self.final_width),
-                dtype=_BF16_DTYPE,
-                device=device,
-            ),
-        )
-        logger.info(
-            "MiniMax H3 AdaLN rebuild slab: %d plans x %d timesteps = %.2f GiB",
-            self.max_plans,
-            width,
-            self.block_params.numel() * 2 / 2**30,
-        )
-
-    def build(
-        self,
-        step_timesteps: list[torch.Tensor],
-        *,
-        embed: Callable[[torch.Tensor], torch.Tensor],
-    ) -> None:
-        """Fill every plan this request will look up, in one streaming pass.
-
-        Each plan keeps its own timestep count as the GEMM batch size, because
-        cuBLAS selects kernels by shape and the selection is not monotonic in M:
-        against the runtime's M == 2, results at M == 4/8/16/64/96 are
-        bit-identical while M == 32 differs in 11760 of 96768 elements and
-        M == 1 (the GEMV path the first denoise step takes) differs in 69.
-        Rebuilding a plan at any other batch size silently perturbs the output.
-
-        The pass reads all 50 adaln_proj layers regardless of how many plans are
-        missing, so a request builds everything it needs before denoising rather
-        than filling in step by step.
-        """
-        wanted: dict[tuple[int, ...], torch.Tensor] = {}
-        for timesteps in step_timesteps:
-            wanted.setdefault(_plan_key(timesteps), timesteps)
-        missing = {k: v for k, v in wanted.items() if k not in self._slots}
-        if not missing:
-            return
-        if len(wanted) > self.max_plans:
-            raise ValueError(
-                f"MiniMax H3 AdaLN rebuild needs {len(wanted)} plans but "
-                f"max_plans is {self.max_plans}"
-            )
-        widest = max(timesteps.numel() for timesteps in wanted.values())
-        if widest > self.max_plan_width:
-            raise ValueError(
-                f"MiniMax H3 AdaLN rebuild hit a {widest}-timestep plan but the "
-                f"slab was allocated for {self.max_plan_width}; raise "
-                "--minimax-h3-adaln-plan-width (t2va needs 2, fl2va 3, ref2va 4)"
-            )
-
-        reset = len(self._slots) + len(missing) > self.max_plans
-        # A reset also evicts this request's cache hits, so rebuild its complete
-        # plan set rather than only the plans that were initially missing.
-        plans_to_build = wanted if reset else missing
-        if reset:
-            self._slots.clear()
-            self.plan_lengths.zero_()
-
-        device = self.block_params.device
-        slots = []
-        pending_slots: dict[tuple[int, ...], int] = {}
-        for offset, (key, timesteps) in enumerate(plans_to_build.items()):
-            slot = len(self._slots) + offset
-            pending_slots[key] = slot
-            slots.append((slot, timesteps.numel(), embed(timesteps.to(device))))
-            self.plan_timesteps[slot, : timesteps.numel()] = timesteps.to(device)
-
-        # adaln_proj is a ColumnParallelLinear: each rank owns a slice of the
-        # output features and all-gathers afterwards. The rebuild has to do the
-        # same rather than read the full width in one go -- a sharded GEMM has a
-        # different N, so cuBLAS picks a different kernel and the outputs stop
-        # matching. It also cuts per-rank checkpoint reads to 1/tp.
-        tp_size = get_tp_world_size()
-        tp_rank = get_tp_rank() if tp_size > 1 else 0
-
-        with ExitStack() as stack:
-            handles = [
-                stack.enter_context(safe_open(f, framework="pt", device=str(device)))
-                for f in self.weight_files
-            ]
-            index = {name: h for h in handles for name in h.keys()}
-
-            def read_shard(name: str, out_features: int) -> torch.Tensor:
-                if tp_size == 1:
-                    return index[name].get_tensor(name)
-                shard = out_features // tp_size
-                start = tp_rank * shard
-                return index[name].get_slice(name)[start : start + shard]
-
-            def project(adaln_input: torch.Tensor, weight, bias) -> torch.Tensor:
-                out = nn.functional.linear(adaln_input, weight, bias)
-                return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
-
-            for layer in range(self.num_layers):
-                prefix = f"blocks.{layer}.adaln_proj.linear"
-                weight = read_shard(f"{prefix}.weight", self.block_width)
-                bias = read_shard(f"{prefix}.bias", self.block_width)
-                for slot, length, adaln_input in slots:
-                    self.block_params[slot, :length, layer] = project(
-                        adaln_input, weight, bias
-                    )
-                del weight, bias
-            prefix = "final_layer.adaln_proj.linear"
-            weight = read_shard(f"{prefix}.weight", self.final_width)
-            bias = read_shard(f"{prefix}.bias", self.final_width)
-            for slot, length, adaln_input in slots:
-                self.final_params[slot, :length] = project(adaln_input, weight, bias)
-            del weight, bias
-
-        for slot, length, _ in slots:
-            self.plan_lengths[slot] = length
-        # Commit host metadata only after every layer has been written. If a
-        # checkpoint read or projection raises, the zero-length slots remain
-        # invisible and a later request can retry the rebuild.
-        self._slots.update(pending_slots)
-        self.rebuilds += 1
-        logger.info(
-            "MiniMax H3 AdaLN: rebuilt %d plan(s), %d/%d resident, pass #%d",
-            len(plans_to_build),
-            len(self._slots),
-            self.max_plans,
-            self.rebuilds,
-        )
-
-    def lookup(self, unique_timesteps: torch.Tensor) -> torch.Tensor:
-        num_timesteps = unique_timesteps.shape[0]
-        matches = self.plan_lengths.eq(num_timesteps) & self.plan_timesteps[
-            :, :num_timesteps
-        ].eq(unique_timesteps).all(dim=-1)
-        if not bool(matches.any()):
-            raise ValueError(
-                "MiniMax H3 AdaLN cache does not cover the request timestep plan"
-            )
-        return matches.to(torch.int64).argmax()
-
-    def block(
-        self,
-        index: int,
-        cache_plan_index: torch.Tensor,
-        num_timesteps: int,
-    ) -> tuple[torch.Tensor, ...]:
-        params = self.block_params[cache_plan_index, :num_timesteps, index]
-        params = params.reshape(-1, 6, self.hidden_size)
-        return tuple(params.unbind(dim=1))
-
-    def final(
-        self,
-        cache_plan_index: torch.Tensor,
-        num_timesteps: int,
-    ) -> tuple[torch.Tensor, ...]:
-        params = self.final_params[cache_plan_index, :num_timesteps]
-        return tuple(params.reshape(-1, 2, self.hidden_size).unbind(dim=1))
-
-
 class MiniMaxH3TokenRefinerBlock(nn.Module):
     """Standard pre-norm transformer block without AdaLN or RoPE."""
 
@@ -1525,6 +1288,41 @@ class MiniMaxH3DiTBlock(nn.Module):
             )
         )
         self.preserve_input_for_cache_dit = False
+        # One fp32 pass changes intermediate BF16 rounding. Fix the opt-in at
+        # model construction so compiled/captured graphs keep a stable path.
+        self._fuse_norm_modulation = (
+            quant_config is None
+            and envs.SGLANG_ENABLE_DIFFUSION_MINIMAX_H3_RMSNORM_SCALE_SHIFT
+        )
+
+    def _norm_modulate(self, x, norm, shift, scale, indices):
+        if self._fuse_norm_modulation and not torch.is_grad_enabled():
+            from sglang.kernels.ops.diffusion import (
+                can_use_rmsnorm_indexed_scale_shift,
+                rmsnorm_indexed_scale_shift,
+            )
+
+            if (
+                type(norm) is nn.RMSNorm
+                and norm.weight is not None
+                and not norm._forward_pre_hooks
+                and not norm._forward_hooks
+                and can_use_rmsnorm_indexed_scale_shift(
+                    x, norm.weight, shift, scale, indices
+                )
+            ):
+                eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+                return rmsnorm_indexed_scale_shift(
+                    x, norm.weight, shift, scale, indices, eps
+                )
+        return _modulate_scale_shift(
+            norm(x),
+            shift,
+            scale,
+            indices,
+            dtype=_BF16_DTYPE,
+            fused_fp32=self._fused_fp32_modulation,
+        )
 
     def forward(
         self,
@@ -1556,15 +1354,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         # first gated residual writes to that tensor; the second one operates on
         # a block-local buffer.
         residual = x
-        h = self.norm1(x)
-        h = _modulate_scale_shift(
-            h,
-            shift_msa,
-            scale_msa,
-            combined_indices,
-            dtype=_BF16_DTYPE,
-            fused_fp32=self._fused_fp32_modulation,
-        )
+        h = self._norm_modulate(x, self.norm1, shift_msa, scale_msa, combined_indices)
         h = self.attn(
             h,
             rope_cache=rope_cache,
@@ -1585,15 +1375,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         )
 
         residual = x
-        h = self.norm2(x)
-        h = _modulate_scale_shift(
-            h,
-            shift_mlp,
-            scale_mlp,
-            combined_indices,
-            dtype=_BF16_DTYPE,
-            fused_fp32=self._fused_fp32_modulation,
-        )
+        h = self._norm_modulate(x, self.norm2, shift_mlp, scale_mlp, combined_indices)
         h = self.mlp(h)
         # `residual` is block-local here (see above), so this stays in-place
         # even while Cache-DiT is attached.
@@ -1738,20 +1520,22 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
     reverse_param_names_mapping = _ARCH_DEFAULTS.reverse_param_names_mapping
     lora_param_names_mapping = _ARCH_DEFAULTS.lora_param_names_mapping
 
-    def prepare_adaln_plans(self, step_timesteps: list[torch.Tensor]) -> None:
-        """Fill the AdaLN cache for this request before denoising starts.
+    def prepare_adaln_plans(
+        self, step_timesteps: list[torch.Tensor]
+    ) -> torch.Tensor | None:
+        """Prepare all BF16 projections and resolve the per-step device slots."""
+        cache = self.adaln_cache
+        if cache is None:
+            return None
 
-        No-op for a prebuilt sidecar; the rebuild path needs the model's own
-        timestep embedding so a filled plan is bit-identical to what resident
-        adaln_proj weights would have produced.
-        """
-        if self.adaln_cache is None or self.adaln_cache.weight_files is None:
-            return
+        keys = plan_keys(step_timesteps)
+        if cache.weight_files is not None:
 
-        def embed(timesteps: torch.Tensor) -> torch.Tensor:
-            return nn.functional.silu(self.time_embedder(timesteps)).to(_BF16_DTYPE)
+            def embed(timesteps: torch.Tensor) -> torch.Tensor:
+                return nn.functional.silu(self.time_embedder(timesteps)).to(_BF16_DTYPE)
 
-        self.adaln_cache.build(step_timesteps, embed=embed)
+            cache.build(step_timesteps, embed=embed, keys=keys)
+        return cache.resolve_slots(step_timesteps, keys=keys)
 
     def _can_batch_block_adaln(self) -> bool:
         return (
@@ -1836,6 +1620,7 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         adaln_cache_model_variant: str | None = None,
         adaln_weight_files: list[str] | None = None,
         adaln_plan_width: int = MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
+        adaln_host_cache_bytes: int = 0,
     ) -> None:
         super().__init__(config=config, hf_config=hf_config)
         arch = self.config
@@ -1948,6 +1733,7 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 model_variant=adaln_cache_model_variant,
                 weight_files=adaln_weight_files,
                 max_plan_width=adaln_plan_width,
+                host_cache_bytes=adaln_host_cache_bytes,
             )
             if self._adaln_precomputed
             else None
@@ -2489,16 +2275,15 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         block_adaln_params = None
         adaln_cache_plan_index = None
         if self.adaln_cache is not None:
-            adaln_cache_plan_index = self.adaln_cache.lookup(
-                unique_timesteps.view(-1).to(device)
-            )
-            block_adaln_params = tuple(
-                self.adaln_cache.block(
-                    index,
-                    adaln_cache_plan_index,
-                    adaln_input.shape[0],
+            adaln_cache_plan_index = kwargs.get("adaln_cache_slot")
+            if adaln_cache_plan_index is None:
+                # Direct model callers may not have prepared the full schedule.
+                adaln_cache_plan_index = self.adaln_cache.lookup(
+                    unique_timesteps.view(-1).to(device)
                 )
-                for index in range(len(self.blocks))
+            block_adaln_params = self.adaln_cache.block_all(
+                cache_plan_index=adaln_cache_plan_index,
+                num_timesteps=adaln_input.shape[0],
             )
         elif self._can_batch_block_adaln():
             local_adaln = torch.stack(

@@ -322,6 +322,8 @@ class ServerArgs(DisaggServerArgsMixin):
     # Widest timestep plan the rebuild slab is sized for; see
     # MINIMAX_H3_ADALN_MAX_PLAN_WIDTH.
     minimax_h3_adaln_plan_width: int = 4
+    # Optional per-rank BF16 host cache for evicted online AdaLN plans.
+    minimax_h3_adaln_host_cache_gb: float = 0.0
     # Explicit quantization method override (e.g. "mxfp8", "fp8", "modelslim").
     # When set, the transformer loader uses it instead of auto-detection.
     quantization: str | None = None
@@ -571,6 +573,13 @@ class ServerArgs(DisaggServerArgsMixin):
     def _validate_parameters(self):
         """check consistency and raise errors for invalid configs"""
         self._validate_scheduler_rpc_timeout()
+        if (
+            not math.isfinite(self.minimax_h3_adaln_host_cache_gb)
+            or self.minimax_h3_adaln_host_cache_gb < 0
+        ):
+            raise ValueError(
+                "--minimax-h3-adaln-host-cache-gb must be finite and nonnegative"
+            )
         self._validate_pipeline()
         self._validate_offload()
         self._validate_direct_gpu_weight_loading()
@@ -1814,6 +1823,16 @@ class ServerArgs(DisaggServerArgsMixin):
                 "for. The default 4 covers every task; a deployment serving "
                 "only t2va (2) or fl2va (3) can shrink the slab proportionally. "
                 "A request exceeding it is rejected rather than truncated."
+            ),
+        )
+        parser.add_argument(
+            "--minimax-h3-adaln-host-cache-gb",
+            type=float,
+            default=ServerArgs.minimax_h3_adaln_host_cache_gb,
+            help=(
+                "Host memory budget in decimal GB per rank for BF16 AdaLN plans "
+                "evicted from the device. Only used with --minimax-h3-adaln-online. "
+                "Defaults to 0 (disabled)."
             ),
         )
         parser.add_argument(

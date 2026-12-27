@@ -323,7 +323,12 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV> __grid_c
           for (uint32_t j = 0; j < kVecSize; ++j) {
             auto partner_vec = output_vec[j];
             auto partner_bits = reinterpret_cast<const uint32_t&>(partner_vec);
+#ifdef USE_ROCM
+            // Each logical 32-lane group owns a separate head on wave64.
+            partner_bits = __shfl(partner_bits, partner_lane, kWarpThreads);
+#else
             partner_bits = __shfl_sync(kActiveMask, partner_bits, partner_lane);
+#endif
             reinterpret_cast<uint32_t&>(partner_vec) = partner_bits;
             auto& values = unpack(output_vec[j]);
             const auto& partner_values = unpack(partner_vec);
@@ -376,10 +381,10 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV> __grid_c
 
 #pragma unroll
     for (uint32_t j = 0; j < kVecSize; ++j) {
-      const auto [x0, x1] = cast<fp32x2_t>(input_vec[j]);
-      elems[2 * j] = x0;
-      elems[2 * j + 1] = x1;
-      sum_of_squares += x0 * x0 + x1 * x1;
+      const auto x = cast<fp32x2_t>(input_vec[j]);
+      elems[2 * j] = x.x;
+      elems[2 * j + 1] = x.y;
+      sum_of_squares += x.x * x.x + x.y * x.y;
     }
 
     sum_of_squares = warp::reduce_sum(sum_of_squares);
@@ -387,9 +392,9 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV> __grid_c
 
 #pragma unroll
     for (uint32_t j = 0; j < kVecSize; ++j) {
-      const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
-      elems[2 * j] *= norm_factor * w0;
-      elems[2 * j + 1] *= norm_factor * w1;
+      const auto w = cast<fp32x2_t>(weight_vec[j]);
+      elems[2 * j] *= norm_factor * w.x;
+      elems[2 * j + 1] *= norm_factor * w.y;
     }
 
     if constexpr (kIsNeox) {
@@ -402,7 +407,11 @@ __global__ void fused_qknorm_rope_warp(const QKNormRopeParamsT<kPackKV> __grid_c
 
 #pragma unroll
         for (uint32_t i = 0; i < kElemsPerThread; ++i) {
+#ifdef USE_ROCM
+          float swapped = __shfl(elems[i], partner_lane, kWarpThreads);
+#else
           float swapped = __shfl_sync(kActiveMask, elems[i], partner_lane);
+#endif
           if (lane_id < kHalfRotaryLanes) {
             swapped = -swapped;
           }

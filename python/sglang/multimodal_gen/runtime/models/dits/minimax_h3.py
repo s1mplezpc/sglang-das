@@ -24,6 +24,7 @@ from sglang.kernels.ops.diffusion import (
     indexed_gate_bf16,
     indexed_gate_bf16_,
     indexed_scale_shift_bf16_,
+    supports_minimax_h3_hcu_qk,
 )
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm,
@@ -411,11 +412,8 @@ def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
     return nn.functional.silu(gate) * up
 
 
-def _is_hcu_gfx936() -> bool:
-    if not is_hcu():
-        return False
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return getattr(props, "gcnArchName", "").partition(":")[0] == "gfx936"
+def _supports_hcu_qk_fusion() -> bool:
+    return is_hcu() and supports_minimax_h3_hcu_qk(torch.cuda.current_device())
 
 
 def _hcu_qknorm_rope_4heads(*args, **kwargs) -> None:
@@ -755,7 +753,7 @@ class MiniMaxH3Attention(nn.Module):
             quant_config is None
             and arch.attention_head_dim == 128
             and rope_dim == 96
-            and _is_hcu_gfx936()
+            and _supports_hcu_qk_fusion()
         )
         self._use_fused_qknorm_rope = (
             current_platform.is_cuda() or self._hcu_bf16

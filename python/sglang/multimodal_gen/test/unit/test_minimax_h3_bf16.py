@@ -12,7 +12,15 @@ from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as h3
 
 
 @pytest.mark.parametrize(
-    "arch,expected", [("gfx936:sramecc+", True), ("gfx938", False), ("gfx92a", False)]
+    "arch,expected",
+    [
+        ("gfx936:sramecc+", True),
+        ("gfx946", True),
+        ("gfx946:sramecc+:xnack-", True),
+        ("gfx9460", False),
+        ("gfx938", False),
+        ("gfx92a", False),
+    ],
 )
 def test_h3_qk_dispatch_uses_current_device(arch, expected):
     with (
@@ -24,7 +32,7 @@ def test_h3_qk_dispatch_uses_current_device(arch, expected):
             return_value=SimpleNamespace(gcnArchName=arch),
         ) as props,
     ):
-        assert h3._is_hcu_gfx936() is expected
+        assert h3._supports_hcu_qk_fusion() is expected
         props.assert_called_once_with(2)
 
 
@@ -70,10 +78,13 @@ def test_qk_norm_probe_and_fallback(allow, compile_mode, probe_ok):
         ("gfx936", False, True, True),
         ("gfx936", False, False, False),
         ("gfx936", True, True, False),
+        ("gfx946", False, True, True),
+        ("gfx946", False, False, False),
+        ("gfx946", True, True, False),
         ("gfx938", False, True, False),
     ],
 )
-def test_only_gfx936_bf16_attention_opts_into_rope(
+def test_hcu_bf16_attention_opts_into_rope(
     arch, quantized, probe_success, expect_fused
 ):
     config = SimpleNamespace(
@@ -92,7 +103,13 @@ def test_only_gfx936_bf16_attention_opts_into_rope(
         ),
         patch.object(h3, "RowParallelLinear", return_value=torch.nn.Identity()),
         patch.object(h3, "current_platform", SimpleNamespace(is_cuda=lambda: False)),
-        patch.object(h3, "_is_hcu_gfx936", return_value=arch == "gfx936"),
+        patch.object(h3, "is_hcu", return_value=True),
+        patch.object(torch.cuda, "current_device", return_value=1),
+        patch.object(
+            torch.cuda,
+            "get_device_properties",
+            return_value=SimpleNamespace(gcnArchName=arch),
+        ),
         patch.object(
             h3, "can_use_fused_inplace_qknorm_rope", return_value=probe_success
         ) as probe,
@@ -105,7 +122,7 @@ def test_only_gfx936_bf16_attention_opts_into_rope(
         ),
     ):
         layer = h3.MiniMaxH3Attention(config, quant, prefix="blocks.0.attn")
-    assert probe.called == (arch == "gfx936" and not quantized)
+    assert probe.called == (arch in ("gfx936", "gfx946") and not quantized)
     assert layer._use_fused_qknorm_rope is expect_fused
     assert layer._use_hcu_4heads is expect_fused
 
@@ -188,9 +205,9 @@ def test_indexed_bf16_tail_and_residual_ownership(width):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
 @torch.no_grad()
-def test_gfx936_refiner_qknorm_without_rope():
-    if not h3._is_hcu_gfx936():
-        pytest.skip("gfx936 required")
+def test_hcu_refiner_qknorm_without_rope():
+    if not h3._supports_hcu_qk_fusion():
+        pytest.skip("gfx936 or gfx946 required")
     torch.manual_seed(73)
     packed = torch.randn(117, 3, 28, 128, dtype=torch.bfloat16, device="cuda")
     work = packed.clone()
@@ -211,9 +228,9 @@ def test_gfx936_refiner_qknorm_without_rope():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="HCU required")
 @pytest.mark.parametrize("heads", [5, 56])
 @torch.no_grad()
-def test_gfx936_partial_rope_preserves_packed_v(heads):
-    if not h3._is_hcu_gfx936():
-        pytest.skip("gfx936 required")
+def test_hcu_partial_rope_preserves_packed_v(heads):
+    if not h3._supports_hcu_qk_fusion():
+        pytest.skip("gfx936 or gfx946 required")
     torch.manual_seed(19)
     packed = torch.randn(17, 3, heads, 128, dtype=torch.bfloat16, device="cuda")
     wq, wk = torch.randn(2, 128, device="cuda").bfloat16().unbind()
@@ -239,7 +256,7 @@ def test_gfx936_partial_rope_preserves_packed_v(heads):
                 round_norm_before_rope=True,
                 allow_hcu=True,
             ):
-                pytest.fail("gfx936 JIT probe failed; check the HCU build environment")
+                pytest.fail("HCU JIT probe failed; check the HCU build environment")
         assert kernel(q, k, wq, wk, cache, pos, **kwargs) is not False
         assert torch.equal(v, packed[:, 2])
         for index, (actual, weight) in enumerate(((q, wq), (k, wk))):

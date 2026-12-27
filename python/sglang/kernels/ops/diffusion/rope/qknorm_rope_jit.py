@@ -67,7 +67,7 @@ def _can_use_fused_qknorm_rope(
     *,
     allow_hcu: bool = False,
 ) -> bool:
-    # Only H3 on gfx936 opts into the ROCm warp implementation.
+    # The H3 caller gates the ROCm implementation by device and BF16 layout.
     if is_hcu() and not allow_hcu:
         return False
     if dtype not in _SUPPORTED_DTYPES or cache_dtype not in _SUPPORTED_CACHE_DTYPES:

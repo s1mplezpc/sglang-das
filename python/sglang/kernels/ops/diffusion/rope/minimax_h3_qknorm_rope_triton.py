@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.diffusion.rope import supports_minimax_h3_hcu_qk
+
 _HEAD_DIM = 128
 _ROTARY_DIM = 96
 _HEADS_PER_BLOCK = 4
@@ -115,10 +117,7 @@ def _can_use_4heads(
         or torch.version.hip is None
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
-        or getattr(
-            torch.cuda.get_device_properties(q.device), "gcnArchName", ""
-        ).partition(":")[0]
-        != "gfx936"
+        or not supports_minimax_h3_hcu_qk(q.device)
         or q.ndim != 3
         or q.shape != k.shape
         or q.shape[-1] != _HEAD_DIM
